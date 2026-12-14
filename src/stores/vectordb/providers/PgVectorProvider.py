@@ -24,8 +24,7 @@ from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine
 from sqlalchemy.schema import CreateIndex, CreateTable, DropTable
 
-from src.stores.llm.text_utils import normalize_for_embedding
-
+from src.stores.llm.text_utils import normalize_for_embedding, remove_stopwords
 from src.stores.database.postgres.session import make_engine
 
 from ..VectorDBEnums import DistanceMetric
@@ -308,7 +307,8 @@ class PgVectorProvider(VectorStore, KeywordSearch):
     @staticmethod
     def _any_word(question: str) -> ColumnElement:
         """A rule that matches when at least ONE word of the question is present."""
-        all_words = func.plainto_tsquery(TEXT_CONFIG, normalize_for_embedding(question))
+        keywords = remove_stopwords(normalize_for_embedding(question))
+        all_words = func.plainto_tsquery(TEXT_CONFIG, keywords)
         return cast(func.replace(cast(all_words, Text), " & ", " | "), TSQUERY)
 
     @staticmethod

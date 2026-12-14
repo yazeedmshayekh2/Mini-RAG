@@ -93,3 +93,11 @@ async def test_can_filter_by_asset(store, invoices):
     hits = await store.keyword_search(invoices, words("invoice lunch", filter=only_a2))
 
     assert [h.id for h in hits] == ["lunch"]
+
+
+async def test_small_words_do_not_match(store, invoices):
+    await store.upsert(invoices, [record("cat", "The cat is on the mat")])
+
+    hits = await store.keyword_search(invoices, words("What is the invoice total?"))
+
+    assert {h.id for h in hits} == {"inv42", "inv43"}

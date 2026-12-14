@@ -2,7 +2,11 @@
 
 import pytest
 
-from src.stores.vectordb.VectorDBSchemas import KeywordQuery, VectorRecord
+from src.stores.vectordb.VectorDBSchemas import (
+    KeywordQuery,
+    MetadataFilter,
+    VectorRecord,
+)
 
 KEYWORD_BACKENDS = ["pgvector"]  # Qdrant does not implement KeywordSearch
 
@@ -48,3 +52,44 @@ async def test_a_full_question_still_finds_the_chunks(store, invoices):
     hits = await store.keyword_search(invoices, words(question))
 
     assert hits[0].id == "inv42"
+
+
+async def test_no_shared_word_finds_nothing(store, invoices):
+    assert await store.keyword_search(invoices, words("giraffe")) == []
+
+
+@pytest.mark.parametrize("text", ["", "  ", "?!"])
+async def test_question_without_words_finds_nothing(store, invoices, text):
+    assert await store.keyword_search(invoices, words(text)) == []
+
+
+@pytest.mark.parametrize("word", ["اغسطس", "فاتوره", "فَاتُورَة", "900"])
+async def test_arabic_spelling_variants_match(store, spec, word):
+    await store.upsert(spec.name, [record("bill", "فاتورة أغسطس بمبلغ ٩٠٠ ريال")])
+
+    hits = await store.keyword_search(spec.name, words(word))
+
+    assert [h.id for h in hits] == ["bill"]
+
+
+async def test_projects_never_see_each_other(store, invoices):
+    await store.upsert(invoices, [record("secret", "Invoice for p2", project="p2")])
+
+    p1 = await store.keyword_search(invoices, words("invoice"))
+    p2 = await store.keyword_search(invoices, words("invoice", project="p2"))
+
+    assert {h.id for h in p1} == {"inv42", "inv43"}
+    assert {h.id for h in p2} == {"secret"}
+
+
+async def test_project_id_is_required(store, invoices):
+    with pytest.raises(ValueError):
+        await store.keyword_search(invoices, words("invoice", project=""))
+
+
+async def test_can_filter_by_asset(store, invoices):
+    only_a2 = MetadataFilter(equals={"asset_id": "a2"})
+
+    hits = await store.keyword_search(invoices, words("invoice lunch", filter=only_a2))
+
+    assert [h.id for h in hits] == ["lunch"]

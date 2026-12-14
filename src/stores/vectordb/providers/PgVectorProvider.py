@@ -18,7 +18,7 @@ from sqlalchemy import (
     select,
     text,
 )
-from sqlalchemy.dialects.postgresql import JSONB, insert
+from sqlalchemy.dialects.postgresql import JSONB, TSVECTOR, insert
 from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine
 from sqlalchemy.schema import CreateIndex, CreateTable, DropTable
@@ -64,6 +64,7 @@ def _table(name: str, vector_size: int | None = None) -> Table:
         Column("embedding", VECTOR(vector_size), nullable=False),
         Column("text", Text, nullable=False),
         Column("metadata", JSONB, nullable=False),
+        Column("search_vector", TSVECTOR),  # NULL until the row is indexed again
     )
 
 
@@ -122,13 +123,26 @@ class PgVectorProvider(VectorStore):
             postgresql_ops={"embedding": "vector_cosine_ops"},
         )
 
+        add_search_vector = text(
+            f'ALTER TABLE {SCHEMA}."{spec.name}"'
+            " ADD COLUMN IF NOT EXISTS search_vector tsvector"
+        )
+
+        words_index = Index(
+            f"ix_{spec.name}_search_vector",
+            table.c.search_vector,
+            postgresql_using="gin",
+        )
+
         async with self._errors(), self.engine.begin() as conn:
             # two workers starting together: the second waits for the first
             await conn.execute(
                 select(func.pg_advisory_xact_lock(func.hashtext(spec.name)))
             )
             await conn.execute(CreateTable(table, if_not_exists=True))
+            await conn.execute(add_search_vector)  # new
             await conn.execute(CreateIndex(vector_index, if_not_exists=True))
+            await conn.execute(CreateIndex(words_index, if_not_exists=True))  # new
 
         info = await self.get_collection_info(spec.name)
         if info.vector_size != spec.vector_size:

@@ -17,11 +17,14 @@ from sqlalchemy import (
     or_,
     select,
     text,
+    cast,
 )
-from sqlalchemy.dialects.postgresql import JSONB, TSVECTOR, insert
+from sqlalchemy.dialects.postgresql import JSONB, TSQUERY, TSVECTOR, insert
 from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine
 from sqlalchemy.schema import CreateIndex, CreateTable, DropTable
+
+from src.stores.llm.text_utils import normalize_for_embedding
 
 from src.stores.database.postgres.session import make_engine
 
@@ -33,10 +36,12 @@ from ..VectorDBExceptions import (
     VectorStoreConnectionError,
     VectorStoreError,
 )
+from ..KeywordSearchInterface import KeywordSearch
 from ..VectorDBInterface import VectorStore
 from ..VectorDBSchemas import (
     CollectionInfo,
     CollectionSpec,
+    KeywordQuery,
     MetadataFilter,
     RetrievedChunk,
     SearchQuery,
@@ -52,6 +57,7 @@ UNDEFINED_TABLE = "42P01"
 WRONG_VECTOR_SIZE = "22000"
 
 ROWS_PER_INSERT = 500
+TEXT_CONFIG = "simple"  # exact words, no stemming: our text mixes Arabic and English
 
 
 def _table(name: str, vector_size: int | None = None) -> Table:
@@ -68,7 +74,7 @@ def _table(name: str, vector_size: int | None = None) -> Table:
     )
 
 
-class PgVectorProvider(VectorStore):
+class PgVectorProvider(VectorStore, KeywordSearch):
     def __init__(self, url: str):
         self._url = url
         self._engine: AsyncEngine | None = None
@@ -189,6 +195,9 @@ class PgVectorProvider(VectorStore):
                 "embedding": r.vector,
                 "text": r.text,
                 "metadata": r.metadata,
+                "search_vector": func.to_tsvector(
+                    TEXT_CONFIG, normalize_for_embedding(r.text)
+                ),
             }
             for r in records
         ]
@@ -200,6 +209,7 @@ class PgVectorProvider(VectorStore):
                 "embedding": new.excluded.embedding,
                 "text": new.excluded.text,
                 "metadata": new.excluded.metadata,
+                "search_vector": new.excluded.search_vector,
             },
         )
 
@@ -234,16 +244,33 @@ class PgVectorProvider(VectorStore):
 
             rows = (await conn.execute(stmt)).all()
 
-        return [
-            RetrievedChunk(
-                id=row.record_id,
-                project_id=row.project_id,
-                text=row.text,
-                score=row.score,
-                metadata=row.metadata,
+        return self._to_chunks(rows)
+
+    async def keyword_search(
+        self, collection: str, query: KeywordQuery
+    ) -> list[RetrievedChunk]:
+        table = _table(collection)
+        any_word = self._any_word(query.text)
+        score = func.ts_rank(table.c.search_vector, any_word)
+
+        stmt = (
+            select(
+                table.c.record_id,
+                table.c.project_id,
+                table.c.text,
+                table.c.metadata,
+                score.label("score"),
             )
-            for row in rows
-        ]
+            .where(*self._conditions(table, query.project_id, query.filter))
+            .where(table.c.search_vector.bool_op("@@")(any_word))
+            .order_by(score.desc(), table.c.record_id)
+            .limit(query.limit)
+        )
+
+        async with self._errors(), self.engine.connect() as conn:
+            rows = (await conn.execute(stmt)).all()
+
+        return self._to_chunks(rows)
 
     async def delete(
         self, collection: str, project_id: str, filter: MetadataFilter | None = None
@@ -264,6 +291,25 @@ class PgVectorProvider(VectorStore):
         )
         async with self._errors(), self.engine.connect() as conn:
             return await conn.scalar(stmt)
+
+    @staticmethod
+    def _to_chunks(rows) -> list[RetrievedChunk]:
+        return [
+            RetrievedChunk(
+                id=row.record_id,
+                project_id=row.project_id,
+                text=row.text,
+                score=row.score,
+                metadata=row.metadata,
+            )
+            for row in rows
+        ]
+
+    @staticmethod
+    def _any_word(question: str) -> ColumnElement:
+        """A rule that matches when at least ONE word of the question is present."""
+        all_words = func.plainto_tsquery(TEXT_CONFIG, normalize_for_embedding(question))
+        return cast(func.replace(cast(all_words, Text), " & ", " | "), TSQUERY)
 
     @staticmethod
     def _conditions(
